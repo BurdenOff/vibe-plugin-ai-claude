@@ -24,6 +24,20 @@ AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-pl
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
 
+### MCP servers and attached files (CLI mode)
+
+When a session in the VibeControls web app has a saved MCP server selection,
+this provider runs Claude Code with exactly those servers: it writes them to
+a private temporary file (mode 0600, removed after the run) and passes
+`--mcp-config <file> --strict-mcp-config`. An empty selection allows no MCP
+server. A session without a selection keeps Claude Code's own MCP
+configuration. The provider declares `mcpSupport` in CLI mode only; the SDK
+mode calls the API directly and has no MCP client.
+
+Files attached to a message are passed by vibe-plugin-ai as `file`
+contexts. Their folders are added with `--add-dir` for that prompt only, so
+Claude Code can open images and large files that are not included inline.
+
 ## Upstream
 
 - **Claude Code** — <https://github.com/anthropics/claude-code>

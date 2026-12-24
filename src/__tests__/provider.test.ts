@@ -4,6 +4,7 @@
  * Tests for the ClaudeProvider class exported via the vibePlugin.
  */
 import { beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { existsSync, readFileSync, statSync } from "node:fs";
 
 // Mock @anthropic-ai/sdk before importing the plugin
 mock.module("@anthropic-ai/sdk", () => {
@@ -41,7 +42,14 @@ mock.module("@anthropic-ai/sdk", () => {
   return { default: MockAnthropic };
 });
 
-const { createPlugin, permissionFlags } = await import("../index.js");
+const {
+  createPlugin,
+  permissionFlags,
+  attachmentDirectories,
+  buildClaudeCliArgs,
+  sessionMcpConfig,
+  writeMcpConfigFile,
+} = await import("../index.js");
 const vibePlugin = createPlugin({ name: "test", dataDir: "/tmp" });
 
 // Extract the provider from the plugin
@@ -280,6 +288,8 @@ describe("ClaudeProvider", () => {
       expect(caps.streaming).toBe(false);
       expect(caps.vision).toBe(false);
       expect(caps.cancelSupport).toBe(false);
+      // Per-session MCP selection works through --mcp-config (CLI only).
+      expect(caps.mcpSupport).toBe(true);
 
       // Restore SDK mode
       provider.setMode!("sdk");
@@ -422,6 +432,99 @@ describe("ClaudeProvider", () => {
     );
   });
 
+  describe("MCP selection and attachments in CLI mode (BOFF-25851, BOFF-25852)", () => {
+    function captureSpawn() {
+      const seen: { cmd: string[]; mcpFile: string | null } = {
+        cmd: [],
+        mcpFile: null,
+      };
+      const spy = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
+        seen.cmd = cmd;
+        const i = cmd.indexOf("--mcp-config");
+        if (i >= 0) {
+          const path = cmd[i + 1]!;
+          seen.mcpFile = readFileSync(path, "utf-8");
+          expect(statSync(path).mode & 0o777).toBe(0o600);
+        }
+        return {
+          stdout: new TextEncoder().encode("OK"),
+          stderr: new TextEncoder().encode(""),
+          exited: Promise.resolve(0),
+        };
+      }) as unknown as typeof Bun.spawn);
+      return { seen, spy };
+    }
+
+    it("runs with exactly the chosen MCP servers and removes the temp file", async () => {
+      provider.setMode!("cli");
+      const session = await provider.createSession({
+        ...sessionConfig,
+        providerConfig: { sessionId: `cli-mcp-${Date.now()}` },
+      });
+      await provider.configureSession(session.id, {
+        mcpConfig: { mcpServers: { github: { command: "gh-mcp" } } },
+      });
+      const { seen, spy } = captureSpawn();
+      try {
+        await provider.sendPrompt(session.id, "list your tools");
+        const i = seen.cmd.indexOf("--mcp-config");
+        expect(i).toBeGreaterThanOrEqual(0);
+        expect(seen.cmd).toContain("--strict-mcp-config");
+        expect(JSON.parse(seen.mcpFile!)).toEqual({
+          mcpServers: { github: { command: "gh-mcp" } },
+        });
+        expect(existsSync(seen.cmd[i + 1]!)).toBe(false);
+      } finally {
+        spy.mockRestore();
+        provider.setMode!("sdk");
+      }
+    });
+
+    it("keeps Claude Code's own MCP config when no selection was saved", async () => {
+      provider.setMode!("cli");
+      const session = await provider.createSession({
+        ...sessionConfig,
+        providerConfig: { sessionId: `cli-nomcp-${Date.now()}` },
+      });
+      const { seen, spy } = captureSpawn();
+      try {
+        await provider.sendPrompt(session.id, "hi");
+        expect(seen.cmd).not.toContain("--mcp-config");
+        expect(seen.cmd).not.toContain("--strict-mcp-config");
+      } finally {
+        spy.mockRestore();
+        provider.setMode!("sdk");
+      }
+    });
+
+    it("lets the CLI read the folders of attached files", async () => {
+      provider.setMode!("cli");
+      const session = await provider.createSession({
+        ...sessionConfig,
+        providerConfig: { sessionId: `cli-files-${Date.now()}` },
+      });
+      const { seen, spy } = captureSpawn();
+      try {
+        await provider.sendPrompt(session.id, "describe the image", [
+          {
+            id: "f1",
+            type: "file",
+            content: "Attached file pic.png",
+            metadata: { directory: "/data/ai-files/s1" },
+          },
+        ]);
+        const i = seen.cmd.indexOf("--add-dir");
+        expect(seen.cmd[i + 1]).toBe("/data/ai-files/s1");
+        // the folder is per prompt, never stored on the session
+        await provider.sendPrompt(session.id, "again");
+        expect(seen.cmd).not.toContain("--add-dir");
+      } finally {
+        spy.mockRestore();
+        provider.setMode!("sdk");
+      }
+    });
+  });
+
   // ── cancelRequest ───────────────────────────────────────────────
 
   describe("cancelRequest", () => {
@@ -460,6 +563,59 @@ describe("ClaudeProvider", () => {
         ]),
       ).rejects.toThrow("not found");
     });
+  });
+});
+
+describe("CLI helpers", () => {
+  it("attachmentDirectories keeps absolute file folders only, once each", () => {
+    expect(
+      attachmentDirectories([
+        { id: "a", type: "file", content: "", metadata: { directory: "/x" } },
+        { id: "b", type: "file", content: "", metadata: { directory: "/x" } },
+        { id: "c", type: "file", content: "", metadata: { directory: "rel" } },
+        {
+          id: "d",
+          type: "plain_text",
+          content: "",
+          metadata: { directory: "/y" },
+        },
+        { id: "e", type: "file", content: "" },
+      ]),
+    ).toEqual(["/x"]);
+    expect(attachmentDirectories(undefined)).toEqual([]);
+  });
+
+  it("sessionMcpConfig accepts only an object of servers", () => {
+    expect(sessionMcpConfig({})).toBeUndefined();
+    expect(sessionMcpConfig({ mcpConfig: [] })).toBeUndefined();
+    expect(sessionMcpConfig({ mcpConfig: { mcpServers: [] } })).toBeUndefined();
+    expect(sessionMcpConfig({ mcpConfig: { mcpServers: {} } })).toEqual({
+      mcpServers: {},
+    });
+  });
+
+  it("buildClaudeCliArgs orders flags before --print", () => {
+    const args = buildClaudeCliArgs(
+      {
+        name: "n",
+        agentType: "claude",
+        model: "m",
+        additionalDirectories: ["/a"],
+      },
+      "/tmp/mcp.json",
+    );
+    expect(args.at(-1)).toBe("--print");
+    expect(args).toContain("--strict-mcp-config");
+    expect(
+      args.slice(args.indexOf("--add-dir"), args.indexOf("--add-dir") + 2),
+    ).toEqual(["--add-dir", "/a"]);
+  });
+
+  it("writeMcpConfigFile writes a private file and cleans it up", () => {
+    const file = writeMcpConfigFile({ mcpServers: { a: { url: "http://x" } } });
+    expect(statSync(file.path).mode & 0o777).toBe(0o600);
+    file.cleanup();
+    expect(existsSync(file.path)).toBe(false);
   });
 });
 

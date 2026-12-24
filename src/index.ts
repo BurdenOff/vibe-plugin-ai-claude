@@ -10,7 +10,9 @@
  * binary is found, error if neither is available.
  */
 
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { Elysia } from "elysia";
 import type {
   HostServices,
@@ -84,6 +86,22 @@ interface AISessionConfig {
   /** Autonomy level for CLI mode; ignored by the SDK adapter. */
   permissionMode?: PermissionMode;
   providerConfig?: Record<string, unknown>;
+  /**
+   * MCP servers this session may use, chosen in the web app and resolved by
+   * vibe-plugin-ai (BOFF-25852). When set, the CLI runs with exactly these
+   * servers (`--mcp-config` + `--strict-mcp-config`); an empty map allows
+   * none. When absent, Claude Code keeps its own MCP configuration.
+   */
+  mcpConfig?: McpConfig;
+  /**
+   * Extra directories the CLI may read for this prompt (attachment folders,
+   * BOFF-25851). Set per prompt, not stored on the session.
+   */
+  additionalDirectories?: string[];
+}
+
+export interface McpConfig {
+  mcpServers: Record<string, unknown>;
 }
 
 interface AISession {
@@ -528,20 +546,77 @@ export function permissionFlags(mode: PermissionMode | undefined): string[] {
   }
 }
 
+/** A usable `mcpConfig` from a session config, or `undefined`. */
+export function sessionMcpConfig(config: {
+  mcpConfig?: unknown;
+}): McpConfig | undefined {
+  const raw = config.mcpConfig;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const servers = (raw as { mcpServers?: unknown }).mcpServers;
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
+    return undefined;
+  }
+  return { mcpServers: servers as Record<string, unknown> };
+}
+
+/**
+ * Folders holding files attached to this prompt (`file` contexts from
+ * vibe-plugin-ai carry `metadata.directory`). Claude Code reads only inside
+ * its working directory and the folders passed with `--add-dir`.
+ */
+export function attachmentDirectories(context?: AIContext[]): string[] {
+  const dirs = new Set<string>();
+  for (const c of context ?? []) {
+    if (c.type !== "file") continue;
+    const dir = c.metadata?.["directory"];
+    if (typeof dir === "string" && dir && isAbsolute(dir)) dirs.add(dir);
+  }
+  return [...dirs];
+}
+
+/** Claude Code CLI arguments for one prompt. */
+export function buildClaudeCliArgs(
+  config: AISessionConfig,
+  mcpConfigPath?: string,
+): string[] {
+  const args: string[] = [];
+  if (config.model) args.push("--model", config.model);
+  if (config.maxTokens) args.push("--max-tokens", String(config.maxTokens));
+  if (config.systemPrompt) args.push("--system-prompt", config.systemPrompt);
+  args.push(...permissionFlags(config.permissionMode));
+  for (const dir of config.additionalDirectories ?? []) {
+    args.push("--add-dir", dir);
+  }
+  if (mcpConfigPath) {
+    args.push("--mcp-config", mcpConfigPath, "--strict-mcp-config");
+  }
+  // Prompt delivered on stdin (see sendPrompt) to avoid CLI flag-parsing
+  // issues with leading dashes and ARG_MAX on long histories.
+  args.push("--print");
+  return args;
+}
+
+/**
+ * Write the session's MCP servers to a private temporary file for
+ * `--mcp-config`. A file, not an inline JSON argument, because server
+ * definitions can hold tokens in `env` and process arguments are visible
+ * to other users of the machine. Returns the path and a cleanup function.
+ */
+export function writeMcpConfigFile(mcpConfig: McpConfig): {
+  path: string;
+  cleanup: () => void;
+} {
+  const dir = mkdtempSync(join(tmpdir(), "vibe-claude-mcp-"));
+  const path = join(dir, "mcp-config.json");
+  writeFileSync(path, JSON.stringify(mcpConfig), { mode: 0o600 });
+  return {
+    path,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
 class ClaudeCliAdapter implements ProviderAdapter {
   readonly mode: ProviderMode = "cli";
-
-  private buildCliArgs(config: AISessionConfig): string[] {
-    const args: string[] = [];
-    if (config.model) args.push("--model", config.model);
-    if (config.maxTokens) args.push("--max-tokens", String(config.maxTokens));
-    if (config.systemPrompt) args.push("--system-prompt", config.systemPrompt);
-    args.push(...permissionFlags(config.permissionMode));
-    // Prompt delivered on stdin (see sendPrompt) to avoid CLI flag-parsing
-    // issues with leading dashes and ARG_MAX on long histories.
-    args.push("--print");
-    return args;
-  }
 
   async sendPrompt(
     prompt: string,
@@ -555,19 +630,28 @@ class ClaudeCliAdapter implements ProviderAdapter {
     metadata?: Record<string, unknown>;
   }> {
     const startTime = Date.now();
-    const args = this.buildCliArgs(config);
+    const mcpConfig = sessionMcpConfig(config);
+    const mcpFile = mcpConfig ? writeMcpConfigFile(mcpConfig) : null;
 
-    const proc = Bun.spawn([CLI_BIN, ...args], {
-      stdin: new TextEncoder().encode(prompt),
-      stdout: "pipe",
-      stderr: "pipe",
-      cwd: config.workingDirectory || process.cwd(),
-      timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
-    });
+    let stdout: string;
+    let stderr: string;
+    let exitCode: number;
+    try {
+      const args = buildClaudeCliArgs(config, mcpFile?.path);
+      const proc = Bun.spawn([CLI_BIN, ...args], {
+        stdin: new TextEncoder().encode(prompt),
+        stdout: "pipe",
+        stderr: "pipe",
+        cwd: config.workingDirectory || process.cwd(),
+        timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
+      });
 
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
+      stdout = await new Response(proc.stdout).text();
+      stderr = await new Response(proc.stderr).text();
+      exitCode = await proc.exited;
+    } finally {
+      mcpFile?.cleanup();
+    }
     const durationMs = Date.now() - startTime;
 
     if (exitCode !== 0 && !stdout) {
@@ -856,6 +940,7 @@ class ClaudeProvider implements AIAgentProvider {
     session.abortController = abortController;
 
     const fullPrompt = this.buildFullPrompt(prompt, context, session.files);
+    const promptConfig = this.promptConfig(session.config, context);
 
     this.logIngester?.append({
       sessionId,
@@ -867,7 +952,7 @@ class ClaudeProvider implements AIAgentProvider {
       const adapter = this.getAdapter();
       const result = await adapter.sendPrompt(
         fullPrompt,
-        session.config,
+        promptConfig,
         abortController.signal,
       );
 
@@ -921,6 +1006,7 @@ class ClaudeProvider implements AIAgentProvider {
     session.abortController = abortController;
 
     const fullPrompt = this.buildFullPrompt(prompt, context, session.files);
+    const promptConfig = this.promptConfig(session.config, context);
 
     this.logIngester?.append({
       sessionId,
@@ -934,7 +1020,7 @@ class ClaudeProvider implements AIAgentProvider {
 
       const result = await adapter.streamPrompt(
         fullPrompt,
-        session.config,
+        promptConfig,
         chunkHandler,
         abortController.signal,
       );
@@ -1001,7 +1087,9 @@ class ClaudeProvider implements AIAgentProvider {
       vision: mode === "sdk",
       fileAttachments: true,
       toolUse: false,
-      mcpSupport: false,
+      // Per-session MCP selection is applied through --mcp-config, which
+      // only the CLI has (BOFF-25852).
+      mcpSupport: mode === "cli",
       voiceMode: false,
       cancelSupport: mode === "sdk",
       modelListing: true,
@@ -1140,6 +1228,17 @@ class ClaudeProvider implements AIAgentProvider {
     if (session.status === "terminated")
       throw new Error("Session is terminated");
     return session;
+  }
+
+  /** Session config plus per-prompt settings (attachment folders). */
+  private promptConfig(
+    config: AISessionConfig,
+    context?: AIContext[],
+  ): AISessionConfig {
+    const dirs = attachmentDirectories(context);
+    return dirs.length > 0
+      ? { ...config, additionalDirectories: dirs }
+      : config;
   }
 
   private buildFullPrompt(
