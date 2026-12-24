@@ -49,6 +49,8 @@ interface AIProviderCapabilities {
   fileAttachments: boolean;
   toolUse: boolean;
   mcpSupport: boolean;
+  /** Modes in which a per-session MCP selection is enforced. */
+  mcpSupportedModes?: ProviderMode[];
   voiceMode: boolean;
   cancelSupport: boolean;
   modelListing: boolean;
@@ -1090,6 +1092,7 @@ class ClaudeProvider implements AIAgentProvider {
       // Per-session MCP selection is applied through --mcp-config, which
       // only the CLI has (BOFF-25852).
       mcpSupport: mode === "cli",
+      mcpSupportedModes: ["cli"],
       voiceMode: false,
       cancelSupport: mode === "sdk",
       modelListing: true,

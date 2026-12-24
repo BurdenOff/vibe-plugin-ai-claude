@@ -290,6 +290,7 @@ describe("ClaudeProvider", () => {
       expect(caps.cancelSupport).toBe(false);
       // Per-session MCP selection works through --mcp-config (CLI only).
       expect(caps.mcpSupport).toBe(true);
+      expect(caps.mcpSupportedModes).toEqual(["cli"]);
 
       // Restore SDK mode
       provider.setMode!("sdk");
