@@ -14,6 +14,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { Elysia } from "elysia";
+import {
+  cliFailureMessage,
+  cliVersion,
+  hostEnv,
+  resolveCli,
+  type CliErrorHint,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -278,15 +286,33 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load, so a CLI installed while the
+ * agent runs (often into ~/.local/bin or ~/.bun/bin) is found (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
+
+/** Known Claude CLI failures and what to do (BOFF-33913). */
+export const CLAUDE_CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match:
+      /not logged in|please run \/login|invalid api key|OAuth token has expired|authentication_error/i,
+    nextStep:
+      "Sign the Claude CLI in: run `claude` in a terminal on this machine and use /login, or give the agent ANTHROPIC_API_KEY (Settings > AI providers) to use the API instead.",
+  },
+  {
+    match: /credit balance is too low|usage limit|rate limit/i,
+    nextStep:
+      "The Claude account has hit a usage or billing limit; check it at https://console.anthropic.com or claude.ai, or wait and retry.",
+  },
+  {
+    match: /could not be started|not found in \$PATH|ENOENT/i,
+    nextStep:
+      "Install it with `vibe ai install claude` (or Plugins > Claude > Prerequisites).",
+  },
+];
 
 const DISPLAY_NAME = "Claude";
 const DEFAULT_MODEL = "claude-sonnet-4-6";
@@ -649,30 +675,46 @@ class ClaudeCliAdapter implements ProviderAdapter {
     const mcpConfig = sessionMcpConfig(config);
     const mcpFile = mcpConfig ? writeMcpConfigFile(mcpConfig) : null;
 
-    let stdout: string;
+    let stdout = "";
     let stderr: string;
-    let exitCode: number;
+    let exitCode: number | null = null;
+    const timeoutMs =
+      (config.providerConfig?.["timeoutMs"] as number) || 300_000;
     try {
       const args = buildClaudeCliArgs(config, mcpFile?.path);
-      const proc = Bun.spawn([CLI_BIN, ...args], {
+      const proc = Bun.spawn([cliBin(), ...args], {
         stdin: new TextEncoder().encode(prompt),
         stdout: "pipe",
         stderr: "pipe",
         cwd: config.workingDirectory || process.cwd(),
-        timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
+        timeout: timeoutMs,
       });
 
       stdout = await new Response(proc.stdout).text();
       stderr = await new Response(proc.stderr).text();
       exitCode = await proc.exited;
+    } catch (err) {
+      stderr = `claude could not be started (${err instanceof Error ? err.message : String(err)}).`;
     } finally {
       mcpFile?.cleanup();
     }
     const durationMs = Date.now() - startTime;
 
-    if (exitCode !== 0 && !stdout) {
+    // A non-zero exit is an error even with output: "Not logged in ·
+    // Please run /login" used to come back as the model's answer.
+    if (exitCode !== 0) {
       throw new Error(
-        `${DISPLAY_NAME} CLI exited with code ${exitCode}: ${stderr}`,
+        cliFailureMessage(
+          `${DISPLAY_NAME} CLI`,
+          {
+            exitCode,
+            stdout,
+            stderr,
+            timedOut: exitCode === null && durationMs >= timeoutMs,
+          },
+          CLAUDE_CLI_ERROR_HINTS,
+          timeoutMs,
+        ),
       );
     }
 
@@ -713,7 +755,7 @@ class ClaudeCliAdapter implements ProviderAdapter {
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
     try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+      const proc = Bun.spawnSync([cliBin(), "--version"], {
         timeout: 5000,
         stdout: "pipe",
         stderr: "ignore",
@@ -808,6 +850,48 @@ class ClaudeProvider implements AIAgentProvider {
 
   getPrereqApiPrefix(): string {
     return API_PREFIX;
+  }
+
+  /** Machine view used to find the CLI (replaced in tests). */
+  private vendorHost: () => VendorCliEnv = hostEnv;
+
+  /**
+   * Readiness for the provider picker and `vibe ai list` (BOFF-33913): an
+   * API key or auth token makes the SDK mode usable; otherwise the Claude
+   * CLI has to be installed (its sign-in is checked when a prompt runs).
+   */
+  async getReadiness(): Promise<{
+    installed: boolean;
+    ready: boolean;
+    version?: string;
+    message: string;
+    nextStep?: string;
+  }> {
+    const auth = await this.resolveAuth().catch(() => undefined);
+    const version = cliVersion(CLI_COMMAND, this.vendorHost());
+    if (auth) {
+      return {
+        installed: true,
+        ready: true,
+        ...(version ? { version } : {}),
+        message: `${DISPLAY_NAME} API (${auth.type === "apiKey" ? "API key" : "auth token"} configured)`,
+      };
+    }
+    if (version) {
+      return {
+        installed: true,
+        ready: true,
+        version,
+        message: `${DISPLAY_NAME} CLI ${version}`,
+      };
+    }
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY_NAME} CLI not found and no ANTHROPIC_API_KEY is set.`,
+      nextStep:
+        "Run `vibe ai install claude` and sign in with `claude` then /login, or give the agent ANTHROPIC_API_KEY (Settings > AI providers).",
+    };
   }
 
   private async resolveAuth(): Promise<ClaudeAuth | undefined> {
@@ -1348,7 +1432,7 @@ class ClaudeProvider implements AIAgentProvider {
 
 function getCliVersion(): string | null {
   try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+    const proc = Bun.spawnSync([cliBin(), "--version"], {
       timeout: 5000,
       stdout: "pipe",
       stderr: "ignore",
