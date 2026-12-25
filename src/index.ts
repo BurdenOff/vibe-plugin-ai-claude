@@ -553,12 +553,12 @@ export function permissionFlags(mode: PermissionMode | undefined): string[] {
  * (`additionalDirectories`). Those come from the prompt's own attachment
  * contexts, never from a stored or client-supplied session config.
  */
-export function withoutPromptOnlySettings<
-  T extends { additionalDirectories?: string[] },
->(config: T): T {
+export function withoutPromptOnlySettings<T extends object>(config: T): T {
   if (!("additionalDirectories" in config)) return config;
-  const copy = { ...config };
-  delete copy.additionalDirectories;
+  const copy: T = { ...config };
+  // The key is known to be present (checked above); the cast only lets
+  // `delete` name it on a generic object type.
+  delete (copy as { additionalDirectories?: unknown }).additionalDirectories;
   return copy;
 }
 

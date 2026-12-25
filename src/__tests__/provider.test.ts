@@ -643,9 +643,11 @@ describe("CLI helpers", () => {
 
 describe("withoutPromptOnlySettings", () => {
   it("drops additionalDirectories and keeps the rest", () => {
-    expect(
-      withoutPromptOnlySettings({ model: "m", additionalDirectories: ["/x"] }),
-    ).toEqual({ model: "m" });
+    const config: { model: string; additionalDirectories?: string[] } = {
+      model: "m",
+      additionalDirectories: ["/x"],
+    };
+    expect(withoutPromptOnlySettings(config)).toEqual({ model: "m" });
   });
 
   it("returns the same object when there is nothing to drop", () => {
