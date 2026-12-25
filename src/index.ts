@@ -548,6 +548,20 @@ export function permissionFlags(mode: PermissionMode | undefined): string[] {
   }
 }
 
+/**
+ * A session config without the settings that are set per prompt only
+ * (`additionalDirectories`). Those come from the prompt's own attachment
+ * contexts, never from a stored or client-supplied session config.
+ */
+export function withoutPromptOnlySettings<
+  T extends { additionalDirectories?: string[] },
+>(config: T): T {
+  if (!("additionalDirectories" in config)) return config;
+  const copy = { ...config };
+  delete copy.additionalDirectories;
+  return copy;
+}
+
 /** A usable `mcpConfig` from a session config, or `undefined`. */
 export function sessionMcpConfig(config: {
   mcpConfig?: unknown;
@@ -909,7 +923,7 @@ class ClaudeProvider implements AIAgentProvider {
 
     const session: ManagedSession = {
       id,
-      config,
+      config: withoutPromptOnlySettings(config),
       status: "active",
       stats: {
         inputTokens: 0,
@@ -1149,7 +1163,7 @@ class ClaudeProvider implements AIAgentProvider {
         `Claude does not support permissionMode '${String(config.permissionMode)}'. Supported CLI modes: ${CLI_SUPPORTED_PERMISSION_MODES.join(", ")}.`,
       );
     }
-    Object.assign(session.config, config);
+    Object.assign(session.config, withoutPromptOnlySettings(config));
     session.updatedAt = new Date().toISOString();
   }
 
@@ -1233,15 +1247,16 @@ class ClaudeProvider implements AIAgentProvider {
     return session;
   }
 
-  /** Session config plus per-prompt settings (attachment folders). */
+  /**
+   * Session config plus per-prompt settings. The attachment folders always
+   * come from this prompt's file contexts; a value stored on the session is
+   * never used, so a session config cannot widen what the CLI may read.
+   */
   private promptConfig(
     config: AISessionConfig,
     context?: AIContext[],
   ): AISessionConfig {
-    const dirs = attachmentDirectories(context);
-    return dirs.length > 0
-      ? { ...config, additionalDirectories: dirs }
-      : config;
+    return { ...config, additionalDirectories: attachmentDirectories(context) };
   }
 
   private buildFullPrompt(

@@ -48,6 +48,7 @@ const {
   attachmentDirectories,
   buildClaudeCliArgs,
   sessionMcpConfig,
+  withoutPromptOnlySettings,
   writeMcpConfigFile,
 } = await import("../index.js");
 const vibePlugin = createPlugin({ name: "test", dataDir: "/tmp" });
@@ -524,6 +525,26 @@ describe("ClaudeProvider", () => {
         provider.setMode!("sdk");
       }
     });
+
+    it("never takes extra folders from the session config", async () => {
+      provider.setMode!("cli");
+      const session = await provider.createSession({
+        ...sessionConfig,
+        additionalDirectories: ["/etc"],
+        providerConfig: { sessionId: `cli-nodirs-${Date.now()}` },
+      } as Parameters<typeof provider.createSession>[0]);
+      await provider.configureSession(session.id, {
+        additionalDirectories: ["/root"],
+      } as Parameters<typeof provider.configureSession>[1]);
+      const { seen, spy } = captureSpawn();
+      try {
+        await provider.sendPrompt(session.id, "hi");
+        expect(seen.cmd).not.toContain("--add-dir");
+      } finally {
+        spy.mockRestore();
+        provider.setMode!("sdk");
+      }
+    });
   });
 
   // ── cancelRequest ───────────────────────────────────────────────
@@ -617,6 +638,19 @@ describe("CLI helpers", () => {
     expect(statSync(file.path).mode & 0o777).toBe(0o600);
     file.cleanup();
     expect(existsSync(file.path)).toBe(false);
+  });
+});
+
+describe("withoutPromptOnlySettings", () => {
+  it("drops additionalDirectories and keeps the rest", () => {
+    expect(
+      withoutPromptOnlySettings({ model: "m", additionalDirectories: ["/x"] }),
+    ).toEqual({ model: "m" });
+  });
+
+  it("returns the same object when there is nothing to drop", () => {
+    const config = { model: "m" };
+    expect(withoutPromptOnlySettings(config)).toBe(config);
   });
 });
 
