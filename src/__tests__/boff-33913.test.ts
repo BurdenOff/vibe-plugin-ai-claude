@@ -15,7 +15,7 @@ mock.module("@anthropic-ai/sdk", () => {
   return { default: MockAnthropic };
 });
 
-const { createPlugin } = await import("../index.js");
+const { createPlugin, createPrereqsRoutes } = await import("../index.js");
 const { hostEnv } = await import("../vendor-cli.js");
 
 interface TestProvider {
@@ -133,5 +133,53 @@ describe("getReadiness", () => {
     });
     expect(r.ready).toBe(true);
     expect(r.message).toContain("API key");
+  });
+});
+
+describe("Claude CLI prereq routes", () => {
+  async function post(app: ReturnType<typeof createPrereqsRoutes>) {
+    const res = await app.handle(
+      new Request("http://localhost/prereqs/install", { method: "POST" }),
+    );
+    return (await res.json()) as {
+      ok: boolean;
+      errors: Array<{ message: string }>;
+    };
+  }
+
+  it("reports status, installs, and explains a CLI still not on PATH", async () => {
+    let installed = false;
+    const app = createPrereqsRoutes(
+      () => {
+        installed = true;
+        return { ok: true, message: "bun add -g x", manual: "" };
+      },
+      () => (installed ? "2.1.358 (Claude Code)" : null),
+    );
+    const status = (await (
+      await app.handle(new Request("http://localhost/prereqs/status"))
+    ).json()) as { satisfied: boolean; missing: unknown[] };
+    expect(status.satisfied).toBe(false);
+    expect(status.missing).toHaveLength(1);
+    expect((await post(app)).ok).toBe(true);
+    expect((await post(app)).ok).toBe(true);
+
+    const lost = createPrereqsRoutes(
+      async () => ({ ok: true, message: "bun add -g x", manual: "" }),
+      async () => null,
+    );
+    const lostBody = await post(lost);
+    expect(lostBody.ok).toBe(false);
+    expect(lostBody.errors[0]?.message).toContain("still not found");
+
+    const failing = createPrereqsRoutes(
+      () => ({ ok: false, message: "Neither bun nor npm", manual: "" }),
+      () => null,
+    );
+    const failBody = await post(failing);
+    expect(failBody.errors[0]?.message).toContain("Neither bun nor npm");
+    expect(failBody.errors[0]?.message).toContain(
+      "npm install -g @anthropic-ai/claude-code",
+    );
   });
 });

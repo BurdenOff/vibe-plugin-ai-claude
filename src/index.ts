@@ -18,8 +18,11 @@ import {
   cliFailureMessage,
   cliVersion,
   hostEnv,
+  installNpmCli,
+  prereqInstallResult,
   resolveCli,
   type CliErrorHint,
+  type InstallOutcome,
   type VendorCliEnv,
 } from "./vendor-cli.js";
 import type {
@@ -754,28 +757,15 @@ class ClaudeCliAdapter implements ProviderAdapter {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([cliBin(), "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0) {
-        return {
-          ok: true,
-          message: `${DISPLAY_NAME} CLI ${proc.stdout.toString().trim()}`,
-        };
-      }
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not available (exit code ${proc.exitCode})`,
-      };
-    } catch {
+    if (!resolveCli(CLI_COMMAND))
       return {
         ok: false,
         message: `${DISPLAY_NAME} CLI not installed or not in PATH`,
       };
-    }
+    const version = await getCliVersion();
+    return version
+      ? { ok: true, message: `${DISPLAY_NAME} CLI ${version}` }
+      : { ok: false, message: `${DISPLAY_NAME} CLI not available` };
   }
 }
 
@@ -868,7 +858,7 @@ class ClaudeProvider implements AIAgentProvider {
     nextStep?: string;
   }> {
     const auth = await this.resolveAuth().catch(() => undefined);
-    const version = cliVersion(CLI_COMMAND, this.vendorHost());
+    const version = await cliVersion(CLI_COMMAND, this.vendorHost());
     if (auth) {
       return {
         installed: true,
@@ -1430,102 +1420,56 @@ class ClaudeProvider implements AIAgentProvider {
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([cliBin(), "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
-  }
-  return null;
+function getCliVersion(): Promise<string | null> {
+  return cliVersion(CLI_COMMAND);
 }
+
+const INSTALL_HINT = `bun add -g ${CLI_NPM_PACKAGE}   (or: npm install -g ${CLI_NPM_PACKAGE})`;
 
 /**
- * Install a global npm CLI, runtime-resiliently. The agent always ships Bun
- * (it IS a Bun process) but NOT npm/node — the production agent image is Alpine
- * + Bun only — so a hard-coded `npm install -g` silently fails there. We try
- * each available global installer in turn and report the last error.
+ * Prereq routes for the Claude CLI. The checks and the install run without
+ * blocking the agent's event loop (BOFF-33913): the install goes through
+ * Bun first (the agent always has it), then npm, falling back to a user
+ * prefix when the global npm folder is not writable.
  */
-function installGlobalNpmCli(pkgSpec: string): {
-  ok: boolean;
-  message: string;
-} {
-  const candidates: string[][] = [
-    ["bun", "install", "-g", pkgSpec],
-    ["npm", "install", "-g", pkgSpec],
-  ];
-  let lastError = "";
-  for (const cmd of candidates) {
-    const exe = cmd[0]!;
-    if (!Bun.which(exe, { PATH: process.env.PATH })) continue;
-    try {
-      const proc = Bun.spawnSync(cmd, {
-        timeout: 180_000,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (proc.exitCode === 0) return { ok: true, message: cmd.join(" ") };
-      lastError =
-        proc.stderr.toString().trim() || `${exe} exited ${proc.exitCode}`;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-    }
-  }
-  return {
-    ok: false,
-    message:
-      lastError ||
-      `No global installer (bun/npm) found. Run manually: bun install -g ${pkgSpec}`,
-  };
-}
-
-function createPrereqsRoutes() {
+export function createPrereqsRoutes(
+  install: () => InstallOutcome | Promise<InstallOutcome> = () =>
+    installNpmCli(CLI_NPM_PACKAGE),
+  version: () => string | null | Promise<string | null> = getCliVersion,
+) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const version = getCliVersion();
+    .get("/status", async () => {
+      const found = await version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: "npm" as const,
                 requiresSudo: false,
-                description: `${DISPLAY_NAME} CLI for CLI mode`,
+                description: `${DISPLAY_NAME} CLI for CLI mode. By hand: ${INSTALL_HINT}`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion()) {
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
+    .post("/install", async () => {
+      if (await version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = await install();
+      if (outcome.ok && !(await version())) {
+        return prereqInstallResult(CLI_COMMAND, {
+          ok: false,
+          message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,
+          manual:
+            "add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with `vibe restart`",
+        });
       }
-
-      const result = installGlobalNpmCli(CLI_NPM_PACKAGE);
-      if (result.ok) {
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      }
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [{ name: CLI_COMMAND, message: result.message }],
-      };
+      return prereqInstallResult(CLI_COMMAND, {
+        ...outcome,
+        manual: outcome.manual || INSTALL_HINT,
+      });
     });
 }
 
