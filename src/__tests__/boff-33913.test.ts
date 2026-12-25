@@ -15,7 +15,12 @@ mock.module("@anthropic-ai/sdk", () => {
   return { default: MockAnthropic };
 });
 
-const { createPlugin, createPrereqsRoutes } = await import("../index.js");
+const {
+  claudeCliSignedIn,
+  createPlugin,
+  createPrereqsRoutes,
+  forgetClaudeSignIn,
+} = await import("../index.js");
 const { hostEnv } = await import("../vendor-cli.js");
 
 interface TestProvider {
@@ -120,6 +125,28 @@ describe("getReadiness", () => {
     expect(r).toMatchObject({ installed: true, ready: true });
   });
 
+  it("is not ready when `claude auth status` says it is not signed in", async () => {
+    forgetClaudeSignIn();
+    const r = await withFakeCli(
+      'if [ "$1" = auth ]; then echo \'{"loggedIn": false, "authMethod": "none"}\'; exit 1; fi; echo "2.1.358 (Claude Code)"',
+      (p) => p.getReadiness(),
+    );
+    expect(r).toMatchObject({ installed: true, ready: false });
+    expect(r.message).toBe(
+      "Claude CLI 2.1.358 (Claude Code) is installed but not signed in.",
+    );
+    expect(r.nextStep).toContain("use /login");
+  });
+
+  it("is ready when the CLI is signed in", async () => {
+    forgetClaudeSignIn();
+    const r = await withFakeCli(
+      'if [ "$1" = auth ]; then echo \'{"loggedIn": true}\'; exit 0; fi; echo "2.1.358 (Claude Code)"',
+      (p) => p.getReadiness(),
+    );
+    expect(r).toMatchObject({ installed: true, ready: true });
+  });
+
   it("names the install and sign-in steps when nothing is set up", async () => {
     const r = await withFakeCli(null, (p) => p.getReadiness());
     expect(r).toMatchObject({ installed: false, ready: false });
@@ -181,5 +208,53 @@ describe("Claude CLI prereq routes", () => {
     expect(failBody.errors[0]?.message).toContain(
       "npm install -g @anthropic-ai/claude-code",
     );
+  });
+});
+
+describe("claudeCliSignedIn", () => {
+  function host(stdout: string, env: Record<string, string> = {}) {
+    const calls: string[][] = [];
+    return {
+      calls,
+      host: {
+        ...hostEnv(),
+        env,
+        run: (cmd: string[]) => {
+          calls.push(cmd);
+          return { exitCode: 0, stdout, stderr: "" };
+        },
+      },
+    };
+  }
+
+  it("reads loggedIn and remembers only a confirmed sign-in", async () => {
+    forgetClaudeSignIn();
+    const out = host('{"loggedIn": false}');
+    expect(await claudeCliSignedIn("/b/claude", out.host)).toBe(false);
+    expect(await claudeCliSignedIn("/b/claude", out.host)).toBe(false);
+    expect(out.calls).toHaveLength(2);
+    const inn = host('warning\n{"loggedIn": true}');
+    expect(await claudeCliSignedIn("/b/claude", inn.host)).toBe(true);
+    expect(await claudeCliSignedIn("/b/claude", inn.host)).toBe(true);
+    expect(inn.calls).toHaveLength(1);
+    forgetClaudeSignIn();
+  });
+
+  it("answers null when the CLI cannot tell", async () => {
+    expect(
+      await claudeCliSignedIn("/b/c", host("2.1.0 (Claude Code)").host),
+    ).toBeNull();
+    expect(await claudeCliSignedIn("/b/c", host("{not json").host)).toBeNull();
+    expect(
+      await claudeCliSignedIn("/b/c", host('{"other": 1}').host),
+    ).toBeNull();
+  });
+
+  it("counts an OAuth token or a cloud provider as signed in", async () => {
+    for (const k of ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"]) {
+      const h = host('{"loggedIn": false}', { [k]: "1" });
+      expect(await claudeCliSignedIn("/b/c", h.host)).toBe(true);
+      expect(h.calls).toHaveLength(0);
+    }
   });
 });

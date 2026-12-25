@@ -297,13 +297,67 @@ function cliBin(): string {
   return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
 
+const SIGN_IN_STEP =
+  "Sign the Claude CLI in: run `claude` in a terminal on this machine and use /login, or give the agent ANTHROPIC_API_KEY (Settings > AI providers) to use the API instead.";
+
+/**
+ * Environment variables that sign the Claude CLI in without a saved login:
+ * an OAuth token, or a cloud provider (Bedrock, Vertex AI, Foundry).
+ */
+const CLI_ENV_AUTH = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+/** A confirmed sign-in is remembered for five minutes per binary. */
+const SIGNED_IN_TTL_MS = 5 * 60_000;
+const signedInAt = new Map<string, number>();
+
+/**
+ * Whether the Claude CLI is signed in, from `claude auth status` (JSON with
+ * `loggedIn`). Null when it cannot tell (an older CLI without the command,
+ * or a check that failed), so readiness does not block on an unknown.
+ */
+export async function claudeCliSignedIn(
+  bin: string,
+  host: VendorCliEnv = hostEnv(),
+): Promise<boolean | null> {
+  if (CLI_ENV_AUTH.some((k) => host.env[k]?.trim())) return true;
+  const seen = signedInAt.get(bin);
+  if (seen !== undefined && Date.now() - seen < SIGNED_IN_TTL_MS) return true;
+  const res = await host.run([bin, "auth", "status"], { timeoutMs: 10_000 });
+  const out = res.stdout;
+  const start = out.indexOf("{");
+  let loggedIn: unknown;
+  try {
+    loggedIn =
+      start >= 0
+        ? (JSON.parse(out.slice(start)) as Record<string, unknown>).loggedIn
+        : undefined;
+  } catch {
+    return null;
+  }
+  if (loggedIn === true) {
+    signedInAt.set(bin, Date.now());
+    return true;
+  }
+  signedInAt.delete(bin);
+  return loggedIn === false ? false : null;
+}
+
+/** Forget remembered sign-ins (after `claude /logout`, and in tests). */
+export function forgetClaudeSignIn(): void {
+  signedInAt.clear();
+}
+
 /** Known Claude CLI failures and what to do (BOFF-33913). */
 export const CLAUDE_CLI_ERROR_HINTS: CliErrorHint[] = [
   {
     match:
       /not logged in|please run \/login|invalid api key|OAuth token has expired|authentication_error/i,
-    nextStep:
-      "Sign the Claude CLI in: run `claude` in a terminal on this machine and use /login, or give the agent ANTHROPIC_API_KEY (Settings > AI providers) to use the API instead.",
+    nextStep: SIGN_IN_STEP,
   },
   {
     match: /credit balance is too low|usage limit|rate limit/i,
@@ -848,7 +902,7 @@ class ClaudeProvider implements AIAgentProvider {
   /**
    * Readiness for the provider picker and `vibe ai list` (BOFF-33913): an
    * API key or auth token makes the SDK mode usable; otherwise the Claude
-   * CLI has to be installed (its sign-in is checked when a prompt runs).
+   * CLI has to be installed and signed in (`claude auth status`).
    */
   async getReadiness(): Promise<{
     installed: boolean;
@@ -858,7 +912,8 @@ class ClaudeProvider implements AIAgentProvider {
     nextStep?: string;
   }> {
     const auth = await this.resolveAuth().catch(() => undefined);
-    const version = await cliVersion(CLI_COMMAND, this.vendorHost());
+    const host = this.vendorHost();
+    const version = await cliVersion(CLI_COMMAND, host);
     if (auth) {
       return {
         installed: true,
@@ -867,7 +922,17 @@ class ClaudeProvider implements AIAgentProvider {
         message: `${DISPLAY_NAME} API (${auth.type === "apiKey" ? "API key" : "auth token"} configured)`,
       };
     }
-    if (version) {
+    const bin = version ? resolveCli(CLI_COMMAND, host) : null;
+    if (version && bin) {
+      if ((await claudeCliSignedIn(bin, host)) === false) {
+        return {
+          installed: true,
+          ready: false,
+          version,
+          message: `${DISPLAY_NAME} CLI ${version} is installed but not signed in.`,
+          nextStep: SIGN_IN_STEP,
+        };
+      }
       return {
         installed: true,
         ready: true,
