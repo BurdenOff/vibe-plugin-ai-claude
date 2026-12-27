@@ -19,6 +19,7 @@ import {
   cliVersion,
   hostEnv,
   installNpmCli,
+  KILL_GRACE_MS,
   prereqInstallResult,
   resolveCli,
   type CliErrorHint,
@@ -619,13 +620,22 @@ export function describeClaudeApiError(err: unknown): Error {
   );
 }
 
+/** The error of a request that was stopped (Stop in the app, a deleted session). */
+const REQUEST_CANCELLED = "Request cancelled";
+
 // ── SDK Adapter ─────────────────────────────────────────────────────────
 
 /** Anthropic SDK type aliases to avoid importing at module level */
 interface AnthropicClient {
   messages: {
-    create(params: Record<string, unknown>): Promise<AnthropicResponse>;
-    stream(params: Record<string, unknown>): AnthropicStream;
+    create(
+      params: Record<string, unknown>,
+      options?: { signal?: AbortSignal },
+    ): Promise<AnthropicResponse>;
+    stream(
+      params: Record<string, unknown>,
+      options?: { signal?: AbortSignal },
+    ): AnthropicStream;
   };
   models?: {
     list(
@@ -696,7 +706,7 @@ class ClaudeSdkAdapter implements ProviderAdapter {
   async sendPrompt(
     prompt: string,
     config: AISessionConfig,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -705,6 +715,7 @@ class ClaudeSdkAdapter implements ProviderAdapter {
     durationMs: number;
     metadata?: Record<string, unknown>;
   }> {
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     const client = await this.getClient();
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
@@ -721,8 +732,14 @@ class ClaudeSdkAdapter implements ProviderAdapter {
 
     let response: AnthropicResponse;
     try {
-      response = await client.messages.create(params);
+      // Stop in the app or a deleted session aborts the HTTP request, so
+      // the API stops writing (and charging for) an answer nobody waits for.
+      response = await client.messages.create(
+        params,
+        signal ? { signal } : undefined,
+      );
     } catch (err) {
+      if (signal?.aborted) throw new Error(REQUEST_CANCELLED, { cause: err });
       throw describeClaudeApiError(err);
     }
     const durationMs = Date.now() - startTime;
@@ -746,7 +763,7 @@ class ClaudeSdkAdapter implements ProviderAdapter {
     prompt: string,
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -755,6 +772,7 @@ class ClaudeSdkAdapter implements ProviderAdapter {
     durationMs: number;
     metadata?: Record<string, unknown>;
   }> {
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     const client = await this.getClient();
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
@@ -769,13 +787,18 @@ class ClaudeSdkAdapter implements ProviderAdapter {
       params["system"] = [{ type: "text", text: config.systemPrompt }];
     }
 
-    const stream = client.messages.stream(params);
+    // The signal aborts the stream's HTTP request (Stop, a deleted session).
+    const stream = client.messages.stream(
+      params,
+      signal ? { signal } : undefined,
+    );
 
     stream.on("text", (text: string) => {
-      onChunk({ type: "text", content: text });
+      if (!signal?.aborted) onChunk({ type: "text", content: text });
     });
 
     stream.on("error", (err: Error) => {
+      if (signal?.aborted) return;
       onChunk({ type: "error", content: describeClaudeApiError(err).message });
     });
 
@@ -783,8 +806,10 @@ class ClaudeSdkAdapter implements ProviderAdapter {
     try {
       finalMessage = await stream.finalMessage();
     } catch (err) {
+      if (signal?.aborted) throw new Error(REQUEST_CANCELLED, { cause: err });
       throw describeClaudeApiError(err);
     }
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     const durationMs = Date.now() - startTime;
 
     onChunk({ type: "done", content: "" });
@@ -959,6 +984,7 @@ class ClaudeCliAdapter implements ProviderAdapter {
   async sendPrompt(
     prompt: string,
     config: AISessionConfig,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -967,6 +993,7 @@ class ClaudeCliAdapter implements ProviderAdapter {
     durationMs: number;
     metadata?: Record<string, unknown>;
   }> {
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     const startTime = Date.now();
     const mcpConfig = sessionMcpConfig(config);
     const mcpFile = mcpConfig ? writeMcpConfigFile(mcpConfig) : null;
@@ -974,6 +1001,8 @@ class ClaudeCliAdapter implements ProviderAdapter {
     let stdout = "";
     let stderr: string;
     let exitCode: number | null = null;
+    let onAbort: (() => void) | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const timeoutMs =
       (config.providerConfig?.["timeoutMs"] as number) || 300_000;
     try {
@@ -985,6 +1014,15 @@ class ClaudeCliAdapter implements ProviderAdapter {
         cwd: config.workingDirectory || process.cwd(),
         timeout: timeoutMs,
       });
+      // Stop in the app, a deleted session or a stopped plugin ends the CLI,
+      // so no claude process keeps running (and possibly editing files)
+      // after nobody waits for its answer: SIGTERM, then SIGKILL.
+      onAbort = (): void => {
+        proc.kill("SIGTERM");
+        killTimer ??= setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
+      };
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
 
       stdout = await new Response(proc.stdout).text();
       stderr = await new Response(proc.stderr).text();
@@ -992,9 +1030,12 @@ class ClaudeCliAdapter implements ProviderAdapter {
     } catch (err) {
       stderr = `claude could not be started (${err instanceof Error ? err.message : String(err)}).`;
     } finally {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      if (killTimer) clearTimeout(killTimer);
       mcpFile?.cleanup();
     }
     const durationMs = Date.now() - startTime;
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
 
     // A non-zero exit is an error even with output: "Not logged in ·
     // Please run /login" used to come back as the model's answer.
@@ -1034,6 +1075,7 @@ class ClaudeCliAdapter implements ProviderAdapter {
     prompt: string,
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -1043,7 +1085,7 @@ class ClaudeCliAdapter implements ProviderAdapter {
     metadata?: Record<string, unknown>;
   }> {
     // CLI does not support true streaming; run full prompt then emit chunks
-    const result = await this.sendPrompt(prompt, config);
+    const result = await this.sendPrompt(prompt, config, signal);
     onChunk({ type: "text", content: result.content });
     onChunk({ type: "done", content: "" });
     return result;
@@ -1113,6 +1155,11 @@ class ClaudeProvider implements AIAgentProvider {
   }
 
   dispose(): void {
+    // A stopped or reloaded plugin ends every running request, so no CLI
+    // process outlives it.
+    for (const session of this.sessions.values()) {
+      session.abortController?.abort();
+    }
     this.sessions.clear();
     this.cachedApiKey = undefined;
     this.cachedAuthToken = undefined;
@@ -1376,8 +1423,7 @@ class ClaudeProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.updatedAt = new Date().toISOString();
+      this.settleFailedRequest(session, abortController.signal.aborted);
 
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
       this.logIngester?.append({
@@ -1388,7 +1434,9 @@ class ClaudeProvider implements AIAgentProvider {
 
       throw err;
     } finally {
-      session.abortController = null;
+      // Only this request's controller: a newer request keeps its own.
+      if (session.abortController === abortController)
+        session.abortController = null;
     }
   }
 
@@ -1445,8 +1493,7 @@ class ClaudeProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.updatedAt = new Date().toISOString();
+      this.settleFailedRequest(session, abortController.signal.aborted);
 
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
       this.logIngester?.append({
@@ -1457,8 +1504,20 @@ class ClaudeProvider implements AIAgentProvider {
 
       throw err;
     } finally {
-      session.abortController = null;
+      // Only this request's controller: a newer request keeps its own.
+      if (session.abortController === abortController)
+        session.abortController = null;
     }
+  }
+
+  /**
+   * The session state after a failed request: a stopped request leaves the
+   * session usable, and a session that was ended meanwhile stays terminated.
+   */
+  private settleFailedRequest(session: ManagedSession, stopped: boolean): void {
+    if (session.status !== "terminated")
+      session.status = stopped ? "active" : "error";
+    session.updatedAt = new Date().toISOString();
   }
 
   // ── Extended Methods ─────────────────────────────────────────────────
