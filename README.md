@@ -38,6 +38,25 @@ Files attached to a message are passed by vibe-plugin-ai as `file`
 contexts. Their folders are added with `--add-dir` for that prompt only, so
 Claude Code can open images and large files that are not included inline.
 
+### Models
+
+With an API key (or auth token), the model picker shows the models that key
+can use, read from the Anthropic Models API (`GET /v1/models`) and reused for
+ten minutes. Without a key (Claude CLI sign-in), or when that request fails,
+it shows a short built-in list: Claude Sonnet 5.6 (the default), Claude Opus
+5.6, Claude Haiku 5.5 and Claude Fable 5.2. The names, limits and prices come
+from Anthropic's [models overview](https://platform.claude.com/docs/en/models/overview).
+Sessions that already use an older model keep it.
+
+### Errors
+
+API failures are shown in plain words with a code and a next step instead of
+the raw JSON body. For example, an account with no credit left reads "Claude
+could not answer: the Anthropic account for this API key has no credit
+left." with the code `CREDIT_EXHAUSTED` and a pointer to Plans & Billing in
+the Claude Console. Other codes: `INVALID_CREDENTIAL`, `PERMISSION_DENIED`,
+`MODEL_NOT_FOUND`, `RATE_LIMITED`, `PROVIDER_OVERLOADED`, `PROVIDER_ERROR`.
+
 ## Upstream
 
 - **Claude Code** — <https://github.com/anthropics/claude-code>

@@ -362,7 +362,7 @@ export const CLAUDE_CLI_ERROR_HINTS: CliErrorHint[] = [
   {
     match: /credit balance is too low|usage limit|rate limit/i,
     nextStep:
-      "The Claude account has hit a usage or billing limit; check it at https://console.anthropic.com or claude.ai, or wait and retry.",
+      "The Claude account has hit a usage or billing limit; check it in the Claude Console (https://platform.claude.com) or on claude.ai, or wait and retry.",
   },
   {
     match: /could not be started|not found in \$PATH|ENOENT/i,
@@ -372,47 +372,252 @@ export const CLAUDE_CLI_ERROR_HINTS: CliErrorHint[] = [
 ];
 
 const DISPLAY_NAME = "Claude";
-const DEFAULT_MODEL = "claude-sonnet-4-6";
+const DEFAULT_MODEL = "claude-sonnet-5-6";
 const DEFAULT_MAX_TOKENS = 8192;
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 const CLI_NPM_PACKAGE = "@anthropic-ai/claude-code";
 
+/**
+ * Fallback model list, used when the Models API cannot be asked (CLI sign-in
+ * without an API key, or the request fails). IDs, context windows, output
+ * limits and prices are taken from Anthropic's models overview
+ * (https://platform.claude.com/docs/en/models/overview), checked 2026-12-27.
+ */
 const CLAUDE_MODELS: AIModelInfo[] = [
   {
-    id: "claude-sonnet-4-6",
-    name: "Claude Sonnet 4.6",
+    id: "claude-sonnet-5-6",
+    name: "Claude Sonnet 5.6",
     provider: PROVIDER_NAME,
-    contextWindow: 200_000,
-    maxOutputTokens: 64_000,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
     supportsVision: true,
     supportsStreaming: true,
-    inputPricePerMToken: 3.0,
-    outputPricePerMToken: 15.0,
+    inputPricePerMToken: 2.0,
+    outputPricePerMToken: 10.0,
   },
   {
-    id: "claude-opus-4-7",
-    name: "Claude Opus 4.7",
+    id: "claude-opus-5-6",
+    name: "Claude Opus 5.6",
     provider: PROVIDER_NAME,
-    contextWindow: 200_000,
-    maxOutputTokens: 32_000,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
     supportsVision: true,
     supportsStreaming: true,
-    inputPricePerMToken: 15.0,
-    outputPricePerMToken: 75.0,
+    inputPricePerMToken: 4.0,
+    outputPricePerMToken: 20.0,
   },
   {
-    id: "claude-haiku-4-5-20251001",
-    name: "Claude Haiku 4.5",
+    id: "claude-haiku-5-5",
+    name: "Claude Haiku 5.5",
     provider: PROVIDER_NAME,
-    contextWindow: 200_000,
-    maxOutputTokens: 8_192,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
     supportsVision: true,
     supportsStreaming: true,
-    inputPricePerMToken: 0.8,
-    outputPricePerMToken: 4.0,
+    inputPricePerMToken: 0.1,
+    outputPricePerMToken: 0.5,
+  },
+  {
+    id: "claude-fable-5-2",
+    name: "Claude Fable 5.2",
+    provider: PROVIDER_NAME,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    supportsVision: true,
+    supportsStreaming: true,
+    inputPricePerMToken: 8.0,
+    outputPricePerMToken: 40.0,
   },
 ];
+
+/**
+ * Base prices (USD per million input and output tokens) of models the API
+ * still serves, from the same overview page. The Models API does not report
+ * prices, so this table fills them in and keeps cost estimates right for
+ * sessions that were created with an older model.
+ */
+const CLAUDE_PRICES: Record<string, [number, number]> = {
+  "claude-fable-5-2": [8, 40],
+  "claude-mythos-5-2": [8, 40],
+  "claude-fable-5-1": [10, 50],
+  "claude-mythos-5-1": [10, 50],
+  "claude-fable-5": [10, 50],
+  "claude-mythos-5": [10, 50],
+  "claude-opus-5-6": [4, 20],
+  "claude-opus-5-5": [4, 20],
+  "claude-opus-5": [5, 25],
+  "claude-opus-4-8": [5, 25],
+  "claude-opus-4-7": [5, 25],
+  "claude-opus-4-6": [5, 25],
+  "claude-opus-4-5": [5, 25],
+  "claude-sonnet-5-6": [2, 10],
+  "claude-sonnet-5-5": [2, 10],
+  "claude-sonnet-5": [2, 10],
+  "claude-sonnet-4-6": [3, 15],
+  "claude-haiku-5-5": [0.1, 0.5],
+  "claude-haiku-4-5": [1, 5],
+};
+
+/** Price of a model ID, dated snapshots included ("claude-haiku-4-5-20251001"). */
+export function claudeModelPrice(id: string): [number, number] | undefined {
+  return CLAUDE_PRICES[id] ?? CLAUDE_PRICES[id.replace(/-\d{8}$/, "")];
+}
+
+/** One entry of the Models API list (GET /v1/models). */
+export interface AnthropicModelEntry {
+  id: string;
+  display_name?: string;
+  max_input_tokens?: number | null;
+  max_tokens?: number | null;
+}
+
+/** How long a model list from the Models API is reused. */
+const MODEL_LIST_TTL_MS = 10 * 60_000;
+/** The Models API request gives up after this long and the fallback is used. */
+const MODEL_LIST_TIMEOUT_MS = 10_000;
+
+/** Turn Models API entries into the provider's model list. */
+export function claudeModelsFromApi(
+  entries: AnthropicModelEntry[],
+): AIModelInfo[] {
+  const fallback = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
+  const seen = new Set<string>();
+  const out: AIModelInfo[] = [];
+  for (const e of entries) {
+    if (typeof e?.id !== "string" || !e.id.startsWith("claude-")) continue;
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    const known = fallback.get(e.id);
+    const price = claudeModelPrice(e.id);
+    out.push({
+      id: e.id,
+      name: e.display_name?.trim() || known?.name || e.id,
+      provider: PROVIDER_NAME,
+      contextWindow: e.max_input_tokens ?? known?.contextWindow ?? 200_000,
+      maxOutputTokens: e.max_tokens ?? known?.maxOutputTokens ?? 64_000,
+      supportsVision: true,
+      supportsStreaming: true,
+      inputPricePerMToken: price?.[0] ?? 0,
+      outputPricePerMToken: price?.[1] ?? 0,
+    });
+  }
+  return out;
+}
+
+/** A Claude API failure in plain words, with a code and what to do. */
+export class ClaudeApiError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly nextStep: string,
+    readonly status?: number,
+  ) {
+    super(message);
+    this.name = "ClaudeApiError";
+  }
+}
+
+const CONSOLE_URL = "https://platform.claude.com";
+
+/** The status, error type and message of an Anthropic SDK error. */
+function apiErrorParts(err: unknown): {
+  status?: number;
+  type?: string;
+  message: string;
+} {
+  const e = (err ?? {}) as Record<string, unknown>;
+  const status = typeof e.status === "number" ? e.status : undefined;
+  // The SDK keeps the parsed body on `error`: {type:"error", error:{type, message}}.
+  let body = e.error as Record<string, unknown> | undefined;
+  let raw = err instanceof Error ? err.message : String(err ?? "");
+  if (!body || typeof body !== "object") {
+    // Without a parsed body the message is "<status> {json}": read the JSON.
+    const start = raw.indexOf("{");
+    if (start >= 0) {
+      try {
+        body = JSON.parse(raw.slice(start)) as Record<string, unknown>;
+      } catch {
+        body = undefined;
+      }
+    }
+  }
+  const inner = (body?.error ?? body) as Record<string, unknown> | undefined;
+  const type = typeof inner?.type === "string" ? inner.type : undefined;
+  if (typeof inner?.message === "string" && inner.message.trim()) {
+    raw = inner.message.trim();
+  }
+  return { status, type: type === "error" ? undefined : type, message: raw };
+}
+
+/**
+ * Turn an Anthropic API failure into a plain message. The SDK's own message
+ * for these is the raw JSON body (`400 {"type":"error",...}`), which the app
+ * used to show as it was (BOFF-25808).
+ */
+export function describeClaudeApiError(err: unknown): Error {
+  if (err instanceof ClaudeApiError) return err;
+  const { status, type, message } = apiErrorParts(err);
+  if (status === undefined && type === undefined) {
+    return err instanceof Error ? err : new Error(message);
+  }
+  if (/credit balance/i.test(message) || type === "billing_error") {
+    return new ClaudeApiError(
+      "Claude could not answer: the Anthropic account for this API key has no credit left.",
+      "CREDIT_EXHAUSTED",
+      `Add credit under Plans & Billing in the Claude Console (${CONSOLE_URL}), or remove the API key and sign the Claude CLI in to use a Claude subscription.`,
+      status,
+    );
+  }
+  if (status === 401 || type === "authentication_error") {
+    return new ClaudeApiError(
+      "Claude could not answer: the Anthropic API key was not accepted.",
+      "INVALID_CREDENTIAL",
+      `Check the key in Settings > AI providers, or create a new one in the Claude Console (${CONSOLE_URL}).`,
+      status,
+    );
+  }
+  if (status === 403 || type === "permission_error") {
+    return new ClaudeApiError(
+      "Claude could not answer: this API key is not allowed to use the chosen model.",
+      "PERMISSION_DENIED",
+      `Pick another model, or check the key's workspace settings in the Claude Console (${CONSOLE_URL}).`,
+      status,
+    );
+  }
+  if (status === 404 || type === "not_found_error") {
+    return new ClaudeApiError(
+      `Claude could not answer: ${message}`,
+      "MODEL_NOT_FOUND",
+      "Pick another model from the list; it shows the models this key can use.",
+      status,
+    );
+  }
+  if (status === 429 || type === "rate_limit_error") {
+    return new ClaudeApiError(
+      "Claude could not answer: the Anthropic account has hit a rate or spend limit.",
+      "RATE_LIMITED",
+      `Wait a minute and try again, or check the limits in the Claude Console (${CONSOLE_URL}).`,
+      status,
+    );
+  }
+  if (status === 529 || type === "overloaded_error") {
+    return new ClaudeApiError(
+      "Claude could not answer: the Claude API is busy right now.",
+      "PROVIDER_OVERLOADED",
+      "Try again in a moment.",
+      status,
+    );
+  }
+  return new ClaudeApiError(
+    `Claude could not answer: ${message}`,
+    "PROVIDER_ERROR",
+    status !== undefined && status >= 500
+      ? "Try again in a moment."
+      : "Check the prompt and the model, then try again.",
+    status,
+  );
+}
 
 // ── SDK Adapter ─────────────────────────────────────────────────────────
 
@@ -421,6 +626,12 @@ interface AnthropicClient {
   messages: {
     create(params: Record<string, unknown>): Promise<AnthropicResponse>;
     stream(params: Record<string, unknown>): AnthropicStream;
+  };
+  models?: {
+    list(
+      params?: { limit?: number },
+      options?: { timeout?: number; maxRetries?: number },
+    ): AsyncIterable<AnthropicModelEntry>;
   };
 }
 
@@ -508,9 +719,12 @@ class ClaudeSdkAdapter implements ProviderAdapter {
       params["system"] = [{ type: "text", text: config.systemPrompt }];
     }
 
-    const response = (await client.messages.create(
-      params,
-    )) as AnthropicResponse;
+    let response: AnthropicResponse;
+    try {
+      response = await client.messages.create(params);
+    } catch (err) {
+      throw describeClaudeApiError(err);
+    }
     const durationMs = Date.now() - startTime;
 
     const content = response.content
@@ -562,10 +776,15 @@ class ClaudeSdkAdapter implements ProviderAdapter {
     });
 
     stream.on("error", (err: Error) => {
-      onChunk({ type: "error", content: err.message });
+      onChunk({ type: "error", content: describeClaudeApiError(err).message });
     });
 
-    const finalMessage = await stream.finalMessage();
+    let finalMessage: AnthropicResponse;
+    try {
+      finalMessage = await stream.finalMessage();
+    } catch (err) {
+      throw describeClaudeApiError(err);
+    }
     const durationMs = Date.now() - startTime;
 
     onChunk({ type: "done", content: "" });
@@ -583,6 +802,26 @@ class ClaudeSdkAdapter implements ProviderAdapter {
       durationMs,
       metadata: { provider: PROVIDER_NAME, mode: "sdk" },
     };
+  }
+
+  /**
+   * The models this key can use, from the Models API (GET /v1/models).
+   * Throws when the list cannot be read; the caller falls back.
+   */
+  async listModels(): Promise<AIModelInfo[]> {
+    const client = await this.getClient();
+    if (!client.models?.list) throw new Error("Models API not available");
+    const entries: AnthropicModelEntry[] = [];
+    for await (const entry of client.models.list(
+      { limit: 100 },
+      { timeout: MODEL_LIST_TIMEOUT_MS, maxRetries: 1 },
+    )) {
+      entries.push(entry);
+      if (entries.length >= 500) break;
+    }
+    const models = claudeModelsFromApi(entries);
+    if (models.length === 0) throw new Error("Models API returned no models");
+    return models;
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
@@ -845,6 +1084,11 @@ class ClaudeProvider implements AIAgentProvider {
   private activeMode: ProviderMode | null = null;
   private adapter: ProviderAdapter | null = null;
   private cachedApiKey: string | undefined;
+  private modelCache: {
+    at: number;
+    auth: string;
+    models: AIModelInfo[];
+  } | null = null;
   private cachedAuthToken: string | undefined;
 
   setHostServices(hs: HostServices): void {
@@ -872,6 +1116,7 @@ class ClaudeProvider implements AIAgentProvider {
     this.sessions.clear();
     this.cachedApiKey = undefined;
     this.cachedAuthToken = undefined;
+    this.modelCache = null;
     this.adapter = null;
     this.activeMode = null;
     this.hostServices = null;
@@ -1218,7 +1463,37 @@ class ClaudeProvider implements AIAgentProvider {
 
   // ── Extended Methods ─────────────────────────────────────────────────
 
+  /**
+   * With an API key or auth token, the models the key can use, from the
+   * Models API (reused for ten minutes). Otherwise, or when that request
+   * fails, the short fallback list checked against Anthropic's docs.
+   */
   async listModels(): Promise<AIModelInfo[]> {
+    const now = Date.now();
+    const auth = await this.resolveAuth().catch(() => undefined);
+    if (auth) {
+      const cached = this.modelCache;
+      // Reused only for the same credential, so a new key gets its own list.
+      if (
+        cached &&
+        cached.auth === auth.value &&
+        now - cached.at < MODEL_LIST_TTL_MS
+      ) {
+        return [...cached.models];
+      }
+      try {
+        const models = await new ClaudeSdkAdapter(
+          async () => auth,
+        ).listModels();
+        this.modelCache = { at: now, auth: auth.value, models };
+        return [...models];
+      } catch (err) {
+        this.log(
+          "info",
+          `Model list from the Claude API failed, using the built-in list: ${describeClaudeApiError(err).message}`,
+        );
+      }
+    }
     return [...CLAUDE_MODELS];
   }
 
@@ -1434,16 +1709,16 @@ class ClaudeProvider implements AIAgentProvider {
     outputTokens: number,
   ): void {
     const model = session.config.model || DEFAULT_MODEL;
-    const modelInfo = CLAUDE_MODELS.find((m) => m.id === model);
+    const price = claudeModelPrice(model);
 
     session.stats.inputTokens += inputTokens;
     session.stats.outputTokens += outputTokens;
     session.stats.requestCount += 1;
 
-    if (modelInfo) {
+    if (price) {
       const cost =
-        (inputTokens / 1_000_000) * modelInfo.inputPricePerMToken +
-        (outputTokens / 1_000_000) * modelInfo.outputPricePerMToken;
+        (inputTokens / 1_000_000) * price[0] +
+        (outputTokens / 1_000_000) * price[1];
       session.stats.estimatedCostUsd += cost;
     }
 

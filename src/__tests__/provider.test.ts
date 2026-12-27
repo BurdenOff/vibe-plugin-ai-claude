@@ -7,8 +7,22 @@ import { beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { existsSync, readFileSync, statSync } from "node:fs";
 
 // Mock @anthropic-ai/sdk before importing the plugin
+/** What the mocked Models API lists; null makes it fail (BOFF-25808). */
+const modelsApi: { entries: Array<Record<string, unknown>> | null } = {
+  entries: null,
+};
+
 mock.module("@anthropic-ai/sdk", () => {
   class MockAnthropic {
+    models = {
+      list: () => {
+        const entries = modelsApi.entries;
+        return (async function* () {
+          if (!entries) throw new Error("401 unauthorized");
+          yield* entries;
+        })();
+      },
+    };
     messages = {
       create: mock(() =>
         Promise.resolve({
@@ -320,24 +334,57 @@ describe("ClaudeProvider", () => {
   // ── listModels ──────────────────────────────────────────────────
 
   describe("listModels", () => {
-    it("returns available Claude models", async () => {
+    it("falls back to the built-in list when the Models API fails", async () => {
+      modelsApi.entries = null;
       const models = await provider.listModels!();
 
-      expect(models.length).toBeGreaterThanOrEqual(3);
+      expect(models.map((m) => m.id)).toEqual([
+        "claude-sonnet-5-6",
+        "claude-opus-5-6",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+      ]);
       expect(models.every((m) => m.provider === "claude")).toBe(true);
 
       const sonnet = models.find((m) => m.id.includes("sonnet"));
       expect(sonnet).toBeDefined();
       expect(sonnet!.supportsVision).toBe(true);
       expect(sonnet!.supportsStreaming).toBe(true);
-      expect(sonnet!.contextWindow).toBe(200_000);
+      expect(sonnet!.contextWindow).toBe(1_000_000);
     });
 
     it("returns a copy (not the internal array)", async () => {
+      modelsApi.entries = null;
       const models1 = await provider.listModels!();
       const models2 = await provider.listModels!();
       expect(models1).not.toBe(models2);
       expect(models1).toEqual(models2);
+    });
+
+    it("asks the Models API when a key is set, and reuses the answer", async () => {
+      process.env["ANTHROPIC_API_KEY"] = "models-api-key";
+      modelsApi.entries = [
+        {
+          id: "claude-opus-5-6",
+          display_name: "Claude Opus 5.6",
+          max_input_tokens: 1_000_000,
+          max_tokens: 128_000,
+        },
+        { id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" },
+      ];
+      const models = await provider.listModels!();
+      expect(models.map((m) => m.id)).toEqual([
+        "claude-opus-5-6",
+        "claude-sonnet-4-6",
+      ]);
+      expect(models[1]!.inputPricePerMToken).toBe(3);
+
+      modelsApi.entries = null;
+      const again = await provider.listModels!();
+      expect(again.map((m) => m.id)).toEqual([
+        "claude-opus-5-6",
+        "claude-sonnet-4-6",
+      ]);
     });
   });
 
