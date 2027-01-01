@@ -1008,7 +1008,15 @@ export function writePrivateFile(
   }
   return {
     path,
-    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    // Never throws, so one failed removal (a locked file on Windows) does
+    // not stop the removal of the run's other private files.
+    cleanup: () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* best effort: the folder is private to the agent's user */
+      }
+    },
   };
 }
 
