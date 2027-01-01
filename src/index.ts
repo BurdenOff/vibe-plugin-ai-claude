@@ -12,7 +12,7 @@
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { Elysia } from "elysia";
 import {
   cliFailureMessage,
@@ -993,6 +993,11 @@ export function writePrivateFile(
   name: string,
   content: string,
 ): { path: string; cleanup: () => void } {
+  // A plain file name only, so the file stays inside the folder cleanup()
+  // removes.
+  if (!name || basename(name) !== name || name === "." || name === "..") {
+    throw new Error(`writePrivateFile needs a plain file name, got "${name}"`);
+  }
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const path = join(dir, name);
   try {

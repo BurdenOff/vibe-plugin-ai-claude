@@ -128,4 +128,13 @@ describe("buildClaudeCliArgs system prompt", () => {
     f.cleanup();
     expect(existsSync(dirname(f.path))).toBe(false);
   });
+
+  it("writePrivateFile refuses a name with a path in it", () => {
+    expect(() => writePrivateFile("vibe-test-", "../x.txt", "c")).toThrow(
+      "plain file name",
+    );
+    expect(() => writePrivateFile("vibe-test-", "a/b.txt", "c")).toThrow(
+      "plain file name",
+    );
+  });
 });
