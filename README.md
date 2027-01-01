@@ -57,6 +57,10 @@ left." with the code `CREDIT_EXHAUSTED` and a pointer to Plans & Billing in
 the Claude Console. Other codes: `INVALID_CREDENTIAL`, `PERMISSION_DENIED`,
 `MODEL_NOT_FOUND`, `RATE_LIMITED`, `PROVIDER_OVERLOADED`, `PROVIDER_ERROR`.
 
+### Prompt privacy
+
+In CLI mode the prompt, including the conversation context, goes to `claude --print` on standard input. A session's system prompt is written to a new file that only the agent's user can read (mode 0600, in a temporary folder with mode 0700) and passed with `--system-prompt-file`; MCP server settings are passed the same way with `--mcp-config`. These files are deleted when the run ends. On Windows the file modes do not apply; the files are in the temporary folder of the account the agent runs as. Neither the prompt nor the system prompt is part of the command line, so other users of the machine cannot read them in the process list.
+
 ## Upstream
 
 - **Claude Code** — <https://github.com/anthropics/claude-code>

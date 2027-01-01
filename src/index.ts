@@ -937,15 +937,21 @@ export function attachmentDirectories(context?: AIContext[]): string[] {
   return [...dirs];
 }
 
-/** Claude Code CLI arguments for one prompt. */
+/**
+ * Claude Code CLI arguments for one prompt. The session's system prompt is
+ * passed as a file (`--system-prompt-file`, see writePrivateFile), never as
+ * text: process arguments are readable by every local user of the machine
+ * (BOFF-36880). Without `systemPromptPath` no system prompt flag is added.
+ */
 export function buildClaudeCliArgs(
   config: AISessionConfig,
   mcpConfigPath?: string,
+  systemPromptPath?: string,
 ): string[] {
   const args: string[] = [];
   if (config.model) args.push("--model", config.model);
   if (config.maxTokens) args.push("--max-tokens", String(config.maxTokens));
-  if (config.systemPrompt) args.push("--system-prompt", config.systemPrompt);
+  if (systemPromptPath) args.push("--system-prompt-file", systemPromptPath);
   args.push(...permissionFlags(config.permissionMode));
   for (const dir of config.additionalDirectories ?? []) {
     args.push("--add-dir", dir);
@@ -969,9 +975,32 @@ export function writeMcpConfigFile(mcpConfig: McpConfig): {
   path: string;
   cleanup: () => void;
 } {
-  const dir = mkdtempSync(join(tmpdir(), "vibe-claude-mcp-"));
-  const path = join(dir, "mcp-config.json");
-  writeFileSync(path, JSON.stringify(mcpConfig), { mode: 0o600 });
+  return writePrivateFile(
+    "vibe-claude-mcp-",
+    "mcp-config.json",
+    JSON.stringify(mcpConfig),
+  );
+}
+
+/**
+ * Write `content` to a file only the agent's user can read: mode 0600, in
+ * a new folder that `mkdtemp` creates with mode 0700. `cleanup` removes the
+ * folder. On Windows the modes do not apply; the file is in the temp folder
+ * of the account the agent runs as.
+ */
+export function writePrivateFile(
+  prefix: string,
+  name: string,
+  content: string,
+): { path: string; cleanup: () => void } {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const path = join(dir, name);
+  try {
+    writeFileSync(path, content, { mode: 0o600, flag: "wx" });
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
   return {
     path,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -996,7 +1025,8 @@ class ClaudeCliAdapter implements ProviderAdapter {
     if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     const startTime = Date.now();
     const mcpConfig = sessionMcpConfig(config);
-    const mcpFile = mcpConfig ? writeMcpConfigFile(mcpConfig) : null;
+    let mcpFile: { path: string; cleanup: () => void } | null = null;
+    let systemPromptFile: { path: string; cleanup: () => void } | null = null;
 
     let stdout = "";
     let stderr: string;
@@ -1006,7 +1036,20 @@ class ClaudeCliAdapter implements ProviderAdapter {
     const timeoutMs =
       (config.providerConfig?.["timeoutMs"] as number) || 300_000;
     try {
-      const args = buildClaudeCliArgs(config, mcpFile?.path);
+      // Created inside the try, so the finally removes whichever exists.
+      mcpFile = mcpConfig ? writeMcpConfigFile(mcpConfig) : null;
+      systemPromptFile = config.systemPrompt
+        ? writePrivateFile(
+            "vibe-claude-system-",
+            "system-prompt.txt",
+            config.systemPrompt,
+          )
+        : null;
+      const args = buildClaudeCliArgs(
+        config,
+        mcpFile?.path,
+        systemPromptFile?.path,
+      );
       const proc = Bun.spawn([cliBin(), ...args], {
         stdin: new TextEncoder().encode(prompt),
         stdout: "pipe",
@@ -1033,6 +1076,7 @@ class ClaudeCliAdapter implements ProviderAdapter {
       if (onAbort) signal?.removeEventListener("abort", onAbort);
       if (killTimer) clearTimeout(killTimer);
       mcpFile?.cleanup();
+      systemPromptFile?.cleanup();
     }
     const durationMs = Date.now() - startTime;
     if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
