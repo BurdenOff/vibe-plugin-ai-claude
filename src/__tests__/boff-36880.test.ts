@@ -31,6 +31,7 @@ interface TestProvider {
 }
 
 const FAKE_CLAUDE = `#!/bin/sh
+mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 dir="$(dirname "$0")"
 printf '%s\\n' "$@" > "$dir/last-args"
 for a in "$@"; do
@@ -40,7 +41,7 @@ f=""; prev=""
 for a in "$@"; do [ "$prev" = "--system-prompt-file" ] && f="$a"; prev="$a"; done
 if [ -n "$f" ]; then
   printf '%s\\n' "$f" > "$dir/last-file"
-  stat -c '%a' "$f" > "$dir/last-file-mode"
+  mode "$f" > "$dir/last-file-mode"
   cat "$f" > "$dir/last-system"
 fi
 cat > "$dir/last-input"
